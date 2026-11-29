@@ -17,6 +17,7 @@
 #define FAT_OFFSET_FILE_ATTRIBUTES  0x0b
 #define FAT_OFFSET_FIRST_CLUSTER  0x1a
 #define FAT_OFFSET_FILE_SIZE  0x1c
+#define FAT_MEDIA_DESCRIPTOR  0xf0 // Removable disk (used in boot sector and FAT[0])
 
 #define FAT_CLUSTER_MARKER_FILLED (1<<14)
 #define FAT_CLUSTER_MARKER_ROM (1<<15)
@@ -107,8 +108,11 @@ uint8_t MassStorageManager::MBR[62] =
     DISK_BLOCK_SIZE / 32, 0x00,
     // Total 16bit sectors count
     DISK_BLOCK_COUNT & 0xff, (DISK_BLOCK_COUNT >> 8) & 0xff,
-    // Disk type (0xF8 for HDD, 0xF0 for removable disks). HDD might be necessaru to enable support for device ejection on all systems (even MacOS)
-    0xF0,
+    // Media descriptor (0xF8 for fixed disks, 0xF0 for removable disks)
+    // Legacy MS-DOS value: it does not drive ejection behavior. The "removable" status seen by the host comes
+    // from the RMB bit of the SCSI INQUIRY response (set by TinyUSB), and ejection is handled at SCSI level
+    // (see tud_msc_test_unit_ready_cb and tud_msc_start_stop_cb). Must match the low byte of FAT[0].
+    FAT_MEDIA_DESCRIPTOR,
     // Sectors count for FAT
     FAT_BLOCK_COUNT & 0xff, (FAT_BLOCK_COUNT >> 8) & 0xff,
     // Sectors per track
@@ -158,7 +162,7 @@ void MassStorageManager::InitStorageContent()
     // Init VFAT
     memset(VFAT, 0, (FAT_BLOCK_COUNT * DISK_BLOCK_SIZE + 3) * sizeof(uint16_t));
     int i = 0;
-    VFAT[i++] = 0x0ff8 | FAT_CLUSTER_MARKER_FILLED; // FAT (last cluster marker - for FAT)
+    VFAT[i++] = (0x0f00 | FAT_MEDIA_DESCRIPTOR) | FAT_CLUSTER_MARKER_FILLED; // FAT[0]: media descriptor in low byte, must match the boot sector
     VFAT[i++] = 0x0fff | FAT_CLUSTER_MARKER_FILLED; // Root directory (last cluster marker) Otherwise, next cluster index
 
     // Clear clusters content
@@ -777,7 +781,9 @@ uint16_t MassStorageManager::CreateFile(const char *fileName, const char *fileEx
             {
                     // .. folder
                     // Point to parent cluster
-                    iClusterNumber = parentFolderCluster;
+                    // FAT specification: when the parent is the root directory, ".." must point to cluster 0
+                    // (the root directory is internally handled as cluster 1 here)
+                    iClusterNumber = (parentFolderCluster == 1) ? 0 : parentFolderCluster;
             }
             else
             {
