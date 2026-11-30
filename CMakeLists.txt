@@ -144,8 +144,12 @@ add_compile_definitions(USE_MASS_STORAGE)
 add_compile_definitions(MASS_STORAGE_DISABLE_AUTOPLAY)
 #add_compile_definitions(MASS_STORAGE_DEBUG)
 
-# Absolute time management
-#add_compile_definitions(PICO_OPAQUE_ABSOLUTE_TIME_T)
+target_compile_options(Brico16Bits PRIVATE --embed-dir=${CMAKE_CURRENT_LIST_DIR}/MassStorageFiles)
+
+# Generated mass storage files (dynamic content), embedded the same way
+file(CONFIGURE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/MassStorageFiles/README_HEADER.TXT
+    CONTENT "Build ${BUILD_DATE_TIME_FULL} - Bouz/@AurelienBricole\n" NEWLINE_STYLE UNIX)
+target_compile_options(Brico16Bits PRIVATE --embed-dir=${CMAKE_CURRENT_BINARY_DIR}/MassStorageFiles)
 
 # create map/bin/hex/uf2 file etc.
 pico_add_extra_outputs(Brico16Bits)

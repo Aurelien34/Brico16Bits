@@ -1,0 +1,2 @@
+;Disable automatic annoying explorer opening after each ROM copy
+UseAutoPlay=0
