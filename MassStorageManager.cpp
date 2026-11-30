@@ -1283,15 +1283,28 @@ uint8_t * MassStorageManager::FindDirectoryClusterData(int directoryClusterIndex
         uint8_t * pMyClusterData = GetClusterMemoryLocation(directoryClusterIndex);
         if (pMyClusterData != NULL)
         {
+            // Parent cluster is given by the ".." entry (second entry of the directory)
             uint16_t parentClusterNumber = (uint16_t)((uint16_t *)(pMyClusterData + DIRECTORY_ENTRY_SIZE + 26))[0];
-            if (parentClusterNumber > 0)
+            // FAT specification: ".." points to cluster 0 when the parent is the root directory (cluster 1 here)
+            if (parentClusterNumber == 0)
             {
-                uint8_t * pMyParentClusterData = GetClusterMemoryLocation(parentClusterNumber);
-                for (int i = 0; i < DIRECTORY_ENTRIES_COUNT; ++i)
+                parentClusterNumber = 1;
+            }
+            // Search our own entry in the parent directory
+            uint8_t * pMyParentClusterData = GetClusterMemoryLocation(parentClusterNumber);
+            for (int i = 0; i < DIRECTORY_ENTRIES_COUNT; ++i)
+            {
+                uint8_t * parentClusterEntry = pMyParentClusterData + DIRECTORY_ENTRY_SIZE * i;
+                if (parentClusterEntry[0] == 0x00)
                 {
-                    uint8_t * myClusterEntry = pMyClusterData + DIRECTORY_ENTRY_SIZE * i;
-                    if (((uint16_t *)(myClusterEntry+ 26))[0] == directoryClusterIndex)
-                        return myClusterEntry;
+                    // End of directory
+                    break;
+                }
+                if (parentClusterEntry[0] != '.' && parentClusterEntry[0] != 0xe5    // Skip special and deleted entries
+                    && parentClusterEntry[0x0b] != 0x0f                             // Skip long file name entries
+                    && ((uint16_t *)(parentClusterEntry + 26))[0] == directoryClusterIndex)
+                {
+                    return parentClusterEntry;
                 }
             }
         }
