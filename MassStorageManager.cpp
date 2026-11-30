@@ -82,8 +82,10 @@ static const uint8_t DriveIconData[]  = {
 #define TO_FAT_DATE(Y,M,D) ((((Y)-1980) << 9) + ((M) << 5) + (D))
 #define TO_FAT_TIME(H,M,S) (((H) << 11) + ((M) << 5) + ((S) >> 1))
 
-uint8_t MassStorageManager::BricoROMBankClusterNumber[FLASH_MAX_ROM_BANKS];
-uint16_t MassStorageManager::VFAT[FAT_BLOCK_COUNT * DISK_BLOCK_SIZE + 3];
+uint16_t MassStorageManager::BricoROMBankClusterNumber[FLASH_MAX_ROM_BANKS];
+uint16_t MassStorageManager::VFAT[FAT_ENTRIES_COUNT_TOTAL];
+uint8_t MassStorageManager::FATImage[FAT_SIZE_BYTES];
+uint8_t MassStorageManager::OverflowCluster[DISK_BLOCK_SIZE];
 uint8_t MassStorageManager::ClustersContent[DISK_BLOCK_COUNT_RAM][DISK_BLOCK_SIZE];
 absolute_time_t MassStorageManager::timeToWaitBeforeInjection;
 absolute_time_t MassStorageManager::timeToWaitBeforeEjection;
@@ -160,7 +162,7 @@ void MassStorageManager::InitStorageContent()
     printf("Initializing storage content\n");
 #endif
     // Init VFAT
-    memset(VFAT, 0, (FAT_BLOCK_COUNT * DISK_BLOCK_SIZE + 3) * sizeof(uint16_t));
+    memset(VFAT, 0, sizeof(VFAT));
     int i = 0;
     VFAT[i++] = (0x0f00 | FAT_MEDIA_DESCRIPTOR) | FAT_CLUSTER_MARKER_FILLED; // FAT[0]: media descriptor in low byte, must match the boot sector
     VFAT[i++] = 0x0fff | FAT_CLUSTER_MARKER_FILLED; // Root directory (last cluster marker) Otherwise, next cluster index
@@ -529,17 +531,17 @@ int32_t MassStorageManager::WriteHook(uint32_t lba, uint32_t offset, uint8_t* bu
         // Do nothing
         return bufsize;
     }
-    else if (lba == 1)
+    else if (lba <= FAT_BLOCK_COUNT)
     {
 #ifdef MASS_STORAGE_DEBUG
     printf("Writing FAT (lba %d)\n", lba);
 #endif
-        WriteFAT(buffer);
+        WriteFAT(lba - 1, buffer);
     }
     else
     {
         // Check if the targetcluster is a ROM directory
-        int iClusterIndex = lba - 1;
+        int iClusterIndex = lba - FAT_BLOCK_COUNT;
 
         WriteCluster(iClusterIndex, buffer);
     }
@@ -627,19 +629,19 @@ int32_t MassStorageManager::ReadHook(uint32_t lba, uint32_t offset, void* buffer
         // Return MBR
         ReadMBR(buffer);
     }
-    else if (lba == 1)
+    else if (lba <= FAT_BLOCK_COUNT)
     {
 #ifdef MASS_STORAGE_DEBUG
     printf("Reading FAT (lba %d)\n", lba);
 #endif
-        ReadFAT(buffer);
+        ReadFAT(lba - 1, buffer);
     }
     else
     {
 #ifdef MASS_STORAGE_DEBUG
-    printf("Reading cluster %d (lba %d)\n", lba - 1, lba);
+    printf("Reading cluster %d (lba %d)\n", lba - FAT_BLOCK_COUNT, lba);
 #endif
-        uint8_t const* addr = GetClusterMemoryLocation(lba - 1) + offset;
+        uint8_t const* addr = GetClusterMemoryLocation(lba - FAT_BLOCK_COUNT) + offset;
         memcpy(buffer, addr, bufsize);
     }
 
@@ -661,49 +663,65 @@ void MassStorageManager::ReadMBR(void* buffer)
     ((uint8_t *)buffer)[512 - 1] = 0xAA;
 }
 
-void MassStorageManager::ReadFAT(void* buffer)
+void MassStorageManager::EncodeFATImage()
 {
-    // Return the VFAT, removing the MSB (ROM cluster marker)
-    // Iterate through VFAT records (16 bits    aligned), processing them 2 by 2
-    // FAT records are 12 bits aligned!
-    uint8_t *pFat = (uint8_t *)buffer;
-    uint16_t *pVFat = (uint16_t *)VFAT;
-    for (int iFatEntry = 0; iFatEntry < FAT_ENTRIES_COUNT_IN_BLOCK; iFatEntry += 2)
+    // Build the on-disk FAT12 image from the VFAT, removing the cluster markers (ROM / filled)
+    // FAT12 entries are 12 bits wide: entry e starts at byte e * 3 / 2
+    // - even entry: low byte in [o], high nibble in the low nibble of [o+1]
+    // - odd entry: low nibble in the high nibble of [o], high byte in [o+1]
+    // With several FAT sectors, some entries straddle 2 sectors: building the whole image avoids special cases
+    memset(FATImage, 0, FAT_SIZE_BYTES);
+    for (int iFatEntry = 0; iFatEntry < FAT_ENTRIES_COUNT_TOTAL; ++iFatEntry)
     {
-        pFat[0] = (uint8_t)FAT_REMOVE_CLUSTER_MARKERS(pVFat[0]);
-        pFat[1] = (uint8_t)((FAT_REMOVE_CLUSTER_MARKERS(pVFat[0]) >> 8) & 0x0f);
-        pFat[1] |= (uint8_t)(FAT_REMOVE_CLUSTER_MARKERS(pVFat[1]) << 4);
-        pFat[2] = (uint8_t)(FAT_REMOVE_CLUSTER_MARKERS(pVFat[1]) >> 4);
-        pFat += 3;
-        pVFat += 2;
+        uint16_t value = FAT_REMOVE_CLUSTER_MARKERS(VFAT[iFatEntry]);
+        int offset = iFatEntry * 3 / 2;
+        if ((iFatEntry & 1) == 0)
+        {
+            FATImage[offset] = (uint8_t)value;
+            FATImage[offset + 1] = (FATImage[offset + 1] & 0xf0) | ((value >> 8) & 0x0f);
+        }
+        else
+        {
+            FATImage[offset] = (FATImage[offset] & 0x0f) | (uint8_t)((value << 4) & 0xf0);
+            FATImage[offset + 1] = (uint8_t)(value >> 4);
+        }
     }
-    // Clear byte to go to 512 (not a multiple of 3)
-    ((uint8_t *)buffer)[510] = 0;
-    ((uint8_t *)buffer)[511] = 0;
 }
 
-void MassStorageManager::WriteFAT(void* buffer)
+void MassStorageManager::DecodeFATImage()
 {
-    // Send host FAT to VFAT
-    // Iterate through VFAT records (16 bits aligned), processing them 2 by 2
-    // FAT records are 12 bits aligned!
-    uint8_t *pFat = (uint8_t *)buffer;
-    uint16_t *pVFat = (uint16_t *)VFAT;
-    for (int iFatEntry = 0; iFatEntry < FAT_ENTRIES_COUNT_IN_BLOCK; iFatEntry += 2)
+    // Send the on-disk FAT12 image to the VFAT, keeping the cluster markers (ROM / filled)
+    for (int iFatEntry = 0; iFatEntry < FAT_ENTRIES_COUNT_TOTAL; ++iFatEntry)
     {
-        uint16_t FAT0, FAT1;
-        FAT0 = *pFat;
-        FAT0 |= ((*(pFat+1) & 0x0f)) << 8;
-        FAT1 = *(pFat+1) >> 4;
-        FAT1 |= *(pFat+2) << 4;
-
-        // Reinject the cluster markers
-        pVFat[0] = FAT0 | (pVFat[0] & FAT_CLUSTER_MARKERS);
-        pVFat[1] = FAT1 | (pVFat[1] & FAT_CLUSTER_MARKERS);
-
-        pFat += 3;
-        pVFat += 2;
+        int offset = iFatEntry * 3 / 2;
+        uint16_t value;
+        if ((iFatEntry & 1) == 0)
+        {
+            value = FATImage[offset] | ((FATImage[offset + 1] & 0x0f) << 8);
+        }
+        else
+        {
+            value = (FATImage[offset] >> 4) | (FATImage[offset + 1] << 4);
+        }
+        VFAT[iFatEntry] = value | (VFAT[iFatEntry] & FAT_CLUSTER_MARKERS);
     }
+}
+
+void MassStorageManager::ReadFAT(int fatSectorIndex, void* buffer)
+{
+    // Return one sector of the FAT
+    EncodeFATImage();
+    memcpy(buffer, FATImage + fatSectorIndex * DISK_BLOCK_SIZE, DISK_BLOCK_SIZE);
+}
+
+void MassStorageManager::WriteFAT(int fatSectorIndex, void* buffer)
+{
+    // Merge one host FAT sector into the current FAT, then update the whole VFAT
+    // This does not depend on the order in which the host writes the FAT sectors: the result is always what
+    // a real disk would contain (entries straddling 2 sectors combine the latest version of each sector)
+    EncodeFATImage();
+    memcpy(FATImage + fatSectorIndex * DISK_BLOCK_SIZE, buffer, DISK_BLOCK_SIZE);
+    DecodeFATImage();
 #ifdef MASS_STORAGE_DEBUG
         DebugCluster(0);
 #endif
@@ -713,10 +731,23 @@ uint16_t MassStorageManager::CreateFile(const char *fileName, const char *fileEx
 {
     uint16_t iClusterNumber = 0;
 
-    if (fileContentSize > DISK_BLOCK_SIZE)
+    // Special folders ("." and "..") do not allocate any cluster, they point to existing ones
+    bool isSpecialFolder = isFolder && fileName[0] == '.';
+
+    // Number of clusters needed (at least one, even for an empty file or a folder)
+    int clusterCount = 0;
+    if (!isSpecialFolder)
     {
-        printf("Small file size is too large, it will be truncated!");
-        fileContentSize = DISK_BLOCK_SIZE;
+        clusterCount = isFolder ? 1 : (fileContentSize + DISK_BLOCK_SIZE - 1) / DISK_BLOCK_SIZE;
+        if (clusterCount < 1)
+        {
+            clusterCount = 1;
+        }
+        if (clusterCount > GetFreeRAMClustersAvailable())
+        {
+            printf("Not enough free clusters to create file %s.%s (%d needed)!\n", fileName, fileExtension, clusterCount);
+            return 0;
+        }
     }
 
     int fileIndex = 0;
@@ -766,13 +797,24 @@ uint16_t MassStorageManager::CreateFile(const char *fileName, const char *fileEx
         pFileDescriptor[25] = pFileDescriptor[17];
 
         // Cluster number
-        if (!isFolder || fileName[0] != '.')
+        if (!isSpecialFolder)
         {
             // File or non special folder
             iClusterNumber = GetNextFreeClusterIndex();
 
-            // Reserve the cluster in VFAT
-            VFAT[iClusterNumber] = 0x0fff | FAT_CLUSTER_MARKER_FILLED; // Only one cluster supported for small file
+            // Reserve the first cluster in VFAT (end of chain marker until a next cluster is linked)
+            VFAT[iClusterNumber] = 0x0fff | FAT_CLUSTER_MARKER_FILLED;
+
+            // Allocate and chain the following clusters
+            // Each cluster must be reserved before asking for the next free one
+            uint16_t iPreviousCluster = iClusterNumber;
+            for (int k = 1; k < clusterCount; ++k)
+            {
+                uint16_t iNextCluster = GetNextFreeClusterIndex();
+                VFAT[iNextCluster] = 0x0fff | FAT_CLUSTER_MARKER_FILLED;   // New end of chain
+                VFAT[iPreviousCluster] = iNextCluster | FAT_CLUSTER_MARKER_FILLED; // Link previous cluster to the new one
+                iPreviousCluster = iNextCluster;
+            }
         }
         else
         {
@@ -798,17 +840,29 @@ uint16_t MassStorageManager::CreateFile(const char *fileName, const char *fileEx
         // File content
         if (!isFolder)
         {
-        // File size (4 bytes, last 2 are 0)
-            pFileDescriptor[28] = fileContentSize & 0xff;
-            pFileDescriptor[29] = (fileContentSize >> 8) & 0xff;
+            // File size (4 bytes, little endian)
+            pFileDescriptor[FAT_OFFSET_FILE_SIZE + 0] = fileContentSize & 0xff;
+            pFileDescriptor[FAT_OFFSET_FILE_SIZE + 1] = (fileContentSize >> 8) & 0xff;
+            pFileDescriptor[FAT_OFFSET_FILE_SIZE + 2] = (fileContentSize >> 16) & 0xff;
+            pFileDescriptor[FAT_OFFSET_FILE_SIZE + 3] = (fileContentSize >> 24) & 0xff;
 
-            // Inject file content
-            uint8_t * pTargetLocation = GetClusterMemoryLocation(iClusterNumber);
-            memcpy(pTargetLocation, fileContent, fileContentSize);
+            // Inject file content, cluster by cluster, following the chain
+            // (clusters of a chain are not guaranteed to be contiguous in memory)
+            uint16_t iCurrentCluster = iClusterNumber;
+            for (int copied = 0; copied < fileContentSize; copied += DISK_BLOCK_SIZE)
+            {
+                int chunkSize = fileContentSize - copied;
+                if (chunkSize > DISK_BLOCK_SIZE)
+                {
+                    chunkSize = DISK_BLOCK_SIZE;
+                }
+                memcpy(GetClusterMemoryLocation(iCurrentCluster), fileContent + copied, chunkSize);
+                iCurrentCluster = FAT_REMOVE_CLUSTER_MARKERS(VFAT[iCurrentCluster]);
+            }
         }
 
         // Create special folder files in the new folder cluster
-        if (isFolder && fileName[0] != '.')
+        if (isFolder && !isSpecialFolder)
         {
             CreateFile(".", "", NULL, 0, false, true, iClusterNumber, currentFolder);
             CreateFile("..", "", NULL, 0, false, true, iClusterNumber, currentFolder);
@@ -821,7 +875,7 @@ uint16_t MassStorageManager::CreateFile(const char *fileName, const char *fileEx
 uint16_t MassStorageManager::GetNextFreeClusterIndex()
 {
     // Iterate through the VFAT and find the next empty space
-    for (int i = 2; i < FAT_ENTRIES_COUNT_TOTAL; ++i)    
+    for (int i = 2; i <= CLUSTER_INDEX_MAX; ++i)
     {
         if (VFAT[i] == 0)
         {
@@ -856,11 +910,23 @@ uint8_t *MassStorageManager::GetClusterMemoryLocation(int clusterIndex)
     {
         pClusterBase = (uint8_t *)RAM_ADDRESS_IMAGE_IN_RAM;
         pClusterLocation = pClusterBase + DISK_BLOCK_SIZE * iClustersInROM;
+        if (iClustersInROM >= DISK_BLOCK_COUNT_ROM)
+        {
+            // Beyond the ROM image: never write outside of it (data is discarded)
+            printf("Cluster 0x%03x is beyond the ROM image capacity, data discarded!\n", clusterIndex);
+            pClusterLocation = OverflowCluster;
+        }
     }
     else
     {
         pClusterBase = (uint8_t *)ClustersContent;
         pClusterLocation = pClusterBase + DISK_BLOCK_SIZE * iClustersInRAM;
+        if (iClustersInRAM >= DISK_BLOCK_COUNT_RAM)
+        {
+            // Beyond the RAM clusters storage: never write outside of it (data is discarded)
+            printf("Cluster 0x%03x is beyond the RAM clusters capacity, data discarded!\n", clusterIndex);
+            pClusterLocation = OverflowCluster;
+        }
     }
 
     // Return requested cluster pointer
@@ -871,7 +937,8 @@ int MassStorageManager::GetFreeRAMClustersAvailable()
 {
     // Iterate through VFat and count RAM allocated clusters
     int clustersAvailable = DISK_BLOCK_COUNT_RAM; 
-    for (int i = 0; i < DISK_BLOCK_COUNT; ++i)
+    // Index 1 is the root directory, index 0 is a reserved FAT entry (no storage)
+    for (int i = 1; i <= CLUSTER_INDEX_MAX; ++i)
     {
         if ((VFAT[i] & FAT_CLUSTER_MARKER_ROM) == 0 && FAT_REMOVE_CLUSTER_MARKERS(VFAT[i]) != 0)
             --clustersAvailable;
@@ -1050,7 +1117,7 @@ bool MassStorageManager::FindClusterDirectoryEntry(int clusterIndex, int &parent
 void MassStorageManager::WriteCluster(int clusterIndex, void* buffer)
 {
 #ifdef MASS_STORAGE_DEBUG
-    printf("Writing cluster 0x%03x (lba %d, cluster state before write: 0x%04x)\n", clusterIndex, clusterIndex + 1, VFAT[clusterIndex]);
+    printf("Writing cluster 0x%03x (lba %d, cluster state before write: 0x%04x)\n", clusterIndex, clusterIndex + FAT_BLOCK_COUNT, VFAT[clusterIndex]);
     DebugCluster(0);
 #endif
 
@@ -1310,4 +1377,4 @@ uint8_t * MassStorageManager::FindDirectoryClusterData(int directoryClusterIndex
         }
     }
     return NULL;
-}
+}
