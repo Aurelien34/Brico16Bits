@@ -1,0 +1,2 @@
+# Embedded byte for byte: LF keeps the shebang working and the sizes in their clusters
+MassStorageFiles/tools/* text eol=lf
