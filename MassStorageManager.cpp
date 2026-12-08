@@ -55,6 +55,20 @@ static const uint8_t DriveIconData[]  = {
 #embed "NeoIcon.ico"
 };
 
+// TOOLS/SENDROM.PY: sends a ROM over the "BricoNeo Data" serial port
+static const uint8_t SendRomData[] = {
+#embed "tools/SENDROM.PY"
+};
+
+// TOOLS/LSPORTS.PY and LSPORTS.PS1 (Windows only): list the BricoNeo serial ports and their role
+static const uint8_t LsPortsPyData[] = {
+#embed "tools/LSPORTS.PY"
+};
+
+static const uint8_t LsPortsPs1Data[] = {
+#embed "tools/LSPORTS.PS1"
+};
+
 #define TO_FAT_DATE(Y,M,D) ((((Y)-1980) << 9) + ((M) << 5) + (D))
 #define TO_FAT_TIME(H,M,S) (((H) << 11) + ((M) << 5) + ((S) >> 1))
 
@@ -160,6 +174,13 @@ void MassStorageManager::InitStorageContent()
     CreateFile("AUTORUN", "INF", (const char *)AutoRunData, sizeof(AutoRunData), true);
     CreateFile("README", "TXT", (const char *)ReadMeData, sizeof(ReadMeData));
     CreateFile("INDEX", "HTM", (const char *)IndexHtmData, sizeof(IndexHtmData));
+    uint16_t toolsFolder = CreateFile("TOOLS", "", NULL, 0, false, true);
+    if (toolsFolder != 0)
+    {
+        CreateFile("SENDROM", "PY", (const char *)SendRomData, sizeof(SendRomData), false, false, toolsFolder);
+        CreateFile("LSPORTS", "PY", (const char *)LsPortsPyData, sizeof(LsPortsPyData), false, false, toolsFolder);
+        CreateFile("LSPORTS", "PS1", (const char *)LsPortsPs1Data, sizeof(LsPortsPs1Data), false, false, toolsFolder);
+    }
     for (int bank = 0; bank < FLASH_MAX_ROM_BANKS; ++bank)
     {
         char bankName[9];
